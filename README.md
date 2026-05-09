@@ -19,7 +19,7 @@ Vercel上ではFlaskアプリとして動かす。
 
 ## 目的
 
-Shopifyで管理している「委託ボックス契約」商品のバリエーション在庫を読み取り、棚ごとの空き状況をSVGで表示する。
+Shopifyで管理している「委託ボックス」タグ付き商品のバリエーション在庫を読み取り、棚ごとの空き状況をSVGで表示する。
 
 たとえば、Shopifyの商品バリエーションを以下のように設定しておく。
 
@@ -98,7 +98,8 @@ Vercelの Project Settings → Environment Variables に以下を設定する。
 
 ```text
 SHOPIFY_STORE_DOMAIN
-SHOPIFY_ADMIN_API_TOKEN
+SHOPIFY_CLIENT_ID
+SHOPIFY_CLIENT_SECRET
 SHOPIFY_API_VERSION
 SHOPIFY_PRODUCT_QUERY
 ```
@@ -107,22 +108,25 @@ SHOPIFY_PRODUCT_QUERY
 
 ```text
 SHOPIFY_STORE_DOMAIN=nuijiro.myshopify.com
-SHOPIFY_ADMIN_API_TOKEN=shpat_xxxxxxxxxxxxxxxxx
+SHOPIFY_CLIENT_ID=Shopify Dev DashboardのクライアントID
+SHOPIFY_CLIENT_SECRET=Shopify Dev Dashboardのシークレット
 SHOPIFY_API_VERSION=2026-04
-SHOPIFY_PRODUCT_QUERY=title:'委託ボックス契約'
+SHOPIFY_PRODUCT_QUERY=tag:'委託ボックス'
 ```
 
 `SHOPIFY_API_VERSION` は未指定の場合、`2026-04` をデフォルトにする。
 
-`SHOPIFY_PRODUCT_QUERY` は未指定の場合、`title:'委託ボックス契約'` をデフォルトにする。
+`SHOPIFY_PRODUCT_QUERY` は未指定の場合、`tag:'委託ボックス'` をデフォルトにする。
 
-Shopify APIトークンはGitHubにコミットしないこと。
+Shopify Dev Dashboardの「シークレット」はAdmin API tokenではない。アプリは `SHOPIFY_CLIENT_ID` / `SHOPIFY_CLIENT_SECRET` を使ったClient Credentials Grantで期限付きの `access_token` を自動取得し、同一Vercel Functionインスタンス内で期限前までキャッシュして利用する。
+
+Client SecretはGitHubにコミットしないこと。Vercel環境変数にはClient IDとClient Secretを設定すること。
 
 ---
 
 ## Shopifyデータ取得仕様
 
-GraphQL Admin APIを使う。
+GraphQL Admin APIを使う。APIアクセス時は、Shopify Dev DashboardのClient ID / Client SecretからClient Credentials Grantで取得した `access_token` を `X-Shopify-Access-Token` ヘッダーに設定する。
 
 取得対象は、`SHOPIFY_PRODUCT_QUERY` に一致する商品。
 
@@ -245,7 +249,7 @@ Shopify API取得に失敗した場合も、JSONやHTMLではなくSVGを返す�
 在庫状況の取得に失敗しました
 ```
 
-可能であれば、エラー内容も小さく表示する。
+本番で内部情報が見えないよう、SVGには汎用的なエラーメッセージを表示し、詳細はVercel Logsに残す。
 
 HTTPステータスは `500` で返す。
 
@@ -260,6 +264,7 @@ Python + Flask + requests で実装する。
 主な関数は以下のように分ける。
 
 ```python
+get_shopify_access_token() -> str
 shopify_graphql(query: str, variables: dict) -> dict
 get_option(selected_options: list[dict], names: list[str]) -> str
 get_quantity(level: dict, quantity_name: str) -> int
@@ -334,8 +339,12 @@ Shopifyのコレクション説明欄には以下を貼る。
 
 ## 注意点
 
-- ページアクセスのたびにShopify APIを読むため、アクセスが増える場合はキャッシュや定期生成方式を検討すること。
-- Shopify Admin APIトークンはGitHubにコミットしないこと。
+- Shopify Dev Dashboardの「シークレット」はAdmin API tokenではない。
+- Client ID / Client Secret からClient Credentials Grantで `access_token` を取得して使う。
+- `access_token` は期限付きのため、アプリ側で自動取得・キャッシュする。
+- Vercel環境変数にはClient IDとClient Secretを入れる。
+- Client SecretはGitHubにコミットしないこと。
+- ページアクセスのたびにShopify GraphQL APIを読むため、アクセスが増える場合はキャッシュや定期生成方式を検討すること。
 - 取得対象商品は `SHOPIFY_PRODUCT_QUERY` で絞り込むこと。
 - 商品バリエーションに `プラン` と `棚番号` のオプションが必要。
 - SVGレスポンスにはキャッシュ無効ヘッダーを付けること。
@@ -348,6 +357,6 @@ Shopifyのコレクション説明欄には以下を貼る。
 - 型ヒントを付ける。
 - APIエラー時もSVGを返す。
 - SVGレスポンスにはキャッシュ無効ヘッダーを付ける。
-- Shopify APIトークンなどの秘密情報をコードに直書きしない。
+- Client Secretなどの秘密情報をコードに直書きしない。
 - 例外処理を入れる。
 - 余計な外部ライブラリは使わない。
