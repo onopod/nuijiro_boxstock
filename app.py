@@ -3,8 +3,10 @@ from __future__ import annotations
 import html
 import os
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 from flask import Flask, Response
@@ -13,8 +15,11 @@ from flask import Flask, Response
 app = Flask(__name__)
 
 DEFAULT_API_VERSION = "2026-04"
-DEFAULT_PRODUCT_QUERY = "title:'委託ボックス契約'"
+DEFAULT_PRODUCT_QUERY = "tag:'委託ボックス'"
 SHOPIFY_GRAPHQL_TIMEOUT_SECONDS = 20
+TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS = 300
+_ACCESS_TOKEN_CACHE: str | None = None
+_ACCESS_TOKEN_EXPIRES_AT: float = 0
 PLAN_OPTION_NAMES = ["プラン", "plan", "Plan"]
 SHELF_OPTION_NAMES = ["棚番号", "棚番", "shelf", "Shelf", "shelf_no", "Shelf No"]
 NO_CACHE_HEADERS = {
@@ -28,27 +33,84 @@ class ShopifyApiError(RuntimeError):
     """Raised when Shopify Admin API returns an unusable response."""
 
 
-def shopify_graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Call Shopify Admin GraphQL API and return the JSON payload."""
-    store_domain = os.environ.get("SHOPIFY_STORE_DOMAIN", "").strip()
-    admin_api_token = os.environ.get("SHOPIFY_ADMIN_API_TOKEN", "").strip()
-    api_version = os.environ.get("SHOPIFY_API_VERSION", DEFAULT_API_VERSION).strip() or DEFAULT_API_VERSION
+def _required_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ShopifyApiError(f"{name} is not set")
+    return value
 
-    if not store_domain:
-        raise ShopifyApiError("SHOPIFY_STORE_DOMAIN is not set")
-    if not admin_api_token:
-        raise ShopifyApiError("SHOPIFY_ADMIN_API_TOKEN is not set")
 
-    endpoint = f"https://{store_domain}/admin/api/{api_version}/graphql.json"
+def _clear_access_token_cache() -> None:
+    global _ACCESS_TOKEN_CACHE, _ACCESS_TOKEN_EXPIRES_AT
+    _ACCESS_TOKEN_CACHE = None
+    _ACCESS_TOKEN_EXPIRES_AT = 0
+
+
+def get_shopify_access_token() -> str:
+    """Fetch and cache a Shopify Admin API access token using Client Credentials Grant."""
+    global _ACCESS_TOKEN_CACHE, _ACCESS_TOKEN_EXPIRES_AT
+
+    if _ACCESS_TOKEN_CACHE and time.time() < _ACCESS_TOKEN_EXPIRES_AT:
+        return _ACCESS_TOKEN_CACHE
+
+    store_domain = _required_env("SHOPIFY_STORE_DOMAIN")
+    client_id = _required_env("SHOPIFY_CLIENT_ID")
+    client_secret = _required_env("SHOPIFY_CLIENT_SECRET")
+
+    token_endpoint = f"https://{store_domain}/admin/oauth/access_token"
     response = requests.post(
+        token_endpoint,
+        json={
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+        },
+        headers={"Content-Type": "application/json"},
+        timeout=SHOPIFY_GRAPHQL_TIMEOUT_SECONDS,
+    )
+
+    if response.status_code >= 400:
+        raise ShopifyApiError(f"Shopify token API returned HTTP {response.status_code}")
+
+    payload = response.json()
+    access_token = str(payload.get("access_token", "")).strip()
+    if not access_token:
+        raise ShopifyApiError("Shopify token API response did not include access_token")
+
+    try:
+        expires_in = int(payload.get("expires_in", 3600))
+    except (TypeError, ValueError):
+        expires_in = 3600
+
+    _ACCESS_TOKEN_CACHE = access_token
+    _ACCESS_TOKEN_EXPIRES_AT = time.time() + expires_in - TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS
+    return access_token
+
+
+def _post_shopify_graphql(endpoint: str, query: str, variables: dict[str, Any] | None) -> requests.Response:
+    access_token = get_shopify_access_token()
+    return requests.post(
         endpoint,
         json={"query": query, "variables": variables or {}},
         headers={
             "Content-Type": "application/json",
-            "X-Shopify-Access-Token": admin_api_token,
+            "X-Shopify-Access-Token": access_token,
         },
         timeout=SHOPIFY_GRAPHQL_TIMEOUT_SECONDS,
     )
+
+
+def shopify_graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Call Shopify Admin GraphQL API and return the JSON payload."""
+    store_domain = _required_env("SHOPIFY_STORE_DOMAIN")
+    api_version = os.environ.get("SHOPIFY_API_VERSION", DEFAULT_API_VERSION).strip() or DEFAULT_API_VERSION
+
+    endpoint = f"https://{store_domain}/admin/api/{api_version}/graphql.json"
+    response = _post_shopify_graphql(endpoint, query, variables)
+
+    if response.status_code == 401:
+        _clear_access_token_cache()
+        response = _post_shopify_graphql(endpoint, query, variables)
 
     if response.status_code >= 400:
         raise ShopifyApiError(f"Shopify API returned HTTP {response.status_code}")
@@ -171,7 +233,7 @@ def _svg_text(value: Any) -> str:
 
 def generate_svg(rows: list[dict[str, Any]], error_message: str | None = None) -> str:
     """Generate an embeddable SVG for box status rows or an error message."""
-    updated_at = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    updated_at = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m-%d %H:%M:%S JST")
     width = 1120
     columns = 5
     card_width = 200
@@ -249,8 +311,9 @@ def healthcheck() -> str:
 def box_status_svg() -> Response:
     try:
         return svg_response(generate_svg(fetch_boxes()))
-    except Exception as exc:
-        return svg_response(generate_svg([], str(exc)), status=500)
+    except Exception:
+        app.logger.exception("Failed to generate box status SVG")
+        return svg_response(generate_svg([], "現在、在庫状況を取得できません。"), status=500)
 
 
 if __name__ == "__main__":
